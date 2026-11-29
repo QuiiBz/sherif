@@ -1,0 +1,11 @@
+packages:
+  - packages/*
+catalog:
+  '@types/react': ^19.0.0
+  react: ^19.0.0
+  react-dom: ^18.0.0
+  typescript: ^5.9.0
+  zod: ^4.0.0
+catalogs:
+  ts6:
+    typescript: ^6.0.0

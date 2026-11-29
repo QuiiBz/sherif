@@ -1,4 +1,4 @@
-use super::{semversion::SemVersion, Package, Workspaces};
+use super::{Package, Workspaces};
 use crate::{
     packages::Config,
     rules::{
@@ -8,7 +8,6 @@ use crate::{
     },
 };
 use anyhow::Result;
-use indexmap::IndexMap;
 use std::path::Path;
 
 #[derive(Debug)]
@@ -73,12 +72,8 @@ impl RootPackage {
         self.0.check_optional_dependencies()
     }
 
-    pub fn get_dependencies(&self) -> Option<IndexMap<String, SemVersion>> {
-        self.0.get_dependencies()
-    }
-
-    pub fn get_dev_dependencies(&self) -> Option<IndexMap<String, SemVersion>> {
-        self.0.get_dev_dependencies()
+    pub fn dependency_specs(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.0.dependency_specs()
     }
 
     pub fn get_config(&self) -> Option<Config> {

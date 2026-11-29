@@ -1,4 +1,3 @@
-use self::semversion::SemVersion;
 use crate::{
     args::{Args, AutofixSelect},
     rules::{
@@ -13,6 +12,7 @@ use root::RootPackage;
 use serde::Deserialize;
 use std::{fs, path::PathBuf};
 
+pub mod pnpm;
 pub mod root;
 pub mod semversion;
 
@@ -20,6 +20,7 @@ pub struct PackagesList {
     pub root_package: RootPackage,
     pub packages: Vec<Package>,
     pub packages_issues: Vec<BoxIssue>,
+    pub catalogs: pnpm::PnpmCatalogs,
 }
 
 #[derive(Deserialize, Debug)]
@@ -210,32 +211,16 @@ impl Package {
         )
     }
 
-    fn get_deps(
-        &self,
-        deps: &Option<IndexMap<String, String>>,
-    ) -> Option<IndexMap<String, SemVersion>> {
-        if let Some(dependencies) = deps {
-            let mut versioned_dependencies =
-                IndexMap::<String, SemVersion>::with_capacity(dependencies.len());
-
-            for (name, version) in dependencies {
-                if let Ok(version) = SemVersion::parse(version) {
-                    versioned_dependencies.insert(name.clone(), version);
-                }
-            }
-
-            return Some(versioned_dependencies);
-        }
-
-        None
+    pub fn dependency_names(&self) -> impl Iterator<Item = &String> {
+        self.inner.dependencies.iter().flat_map(IndexMap::keys)
     }
 
-    pub fn get_dependencies(&self) -> Option<IndexMap<String, SemVersion>> {
-        self.get_deps(&self.inner.dependencies)
-    }
-
-    pub fn get_dev_dependencies(&self) -> Option<IndexMap<String, SemVersion>> {
-        self.get_deps(&self.inner.dev_dependencies)
+    pub fn dependency_specs(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.inner
+            .dependencies
+            .iter()
+            .flatten()
+            .chain(self.inner.dev_dependencies.iter().flatten())
     }
 
     pub fn is_ignored(&self, ignored_packages: &[String]) -> bool {

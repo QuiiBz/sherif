@@ -1,3 +1,4 @@
+use crate::packages::pnpm::{PnpmCatalogs, PnpmWorkspace};
 use crate::packages::root::RootPackage;
 use crate::packages::semversion::SemVersion;
 use crate::packages::{Config, Package, PackagesList};
@@ -12,16 +13,10 @@ use crate::rules::unsync_similar_dependencies::{
 use crate::rules::{BoxIssue, IssuesList, PackageType};
 use anyhow::{anyhow, Result};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
 use std::fs::{self};
 use std::path::{Path, PathBuf};
 
 const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PnpmWorkspace {
-    pub packages: Vec<String>,
-}
 
 pub fn collect_packages(root: &Path) -> Result<PackagesList> {
     let root_package = RootPackage::new(root)?;
@@ -31,22 +26,22 @@ pub fn collect_packages(root: &Path) -> Result<PackagesList> {
     let mut non_existant_paths = Vec::new();
     let mut is_pnpm_workspace = false;
 
-    if packages_list.is_none() {
-        let pnpm_workspace = root.join(PNPM_WORKSPACE);
-
-        if !pnpm_workspace.is_file() {
-            return Err(anyhow!(
-                    "No `workspaces` field in the root `package.json`, or `pnpm-workspace.yaml` file not found in {:?}",
-                    root
-                ));
+    let pnpm_workspace = root.join(PNPM_WORKSPACE);
+    let catalogs = if pnpm_workspace.is_file() {
+        let workspace: PnpmWorkspace = serde_yaml::from_str(&fs::read_to_string(pnpm_workspace)?)?;
+        if packages_list.is_none() {
+            packages_list = Some(workspace.packages);
+            is_pnpm_workspace = true;
         }
-
-        let root_package = fs::read_to_string(pnpm_workspace)?;
-        let workspace: PnpmWorkspace = serde_yaml::from_str(&root_package)?;
-
-        packages_list = Some(workspace.packages);
-        is_pnpm_workspace = true;
-    }
+        workspace.catalogs
+    } else if packages_list.is_some() {
+        PnpmCatalogs::default()
+    } else {
+        return Err(anyhow!(
+            "No `workspaces` field in the root `package.json`, or `pnpm-workspace.yaml` file not found in {:?}",
+            root
+        ));
+    };
 
     let mut packages_issues: Vec<BoxIssue> = Vec::new();
 
@@ -252,7 +247,37 @@ pub fn collect_packages(root: &Path) -> Result<PackagesList> {
         root_package,
         packages,
         packages_issues,
+        catalogs,
     })
+}
+
+type WorkspaceVersions = IndexMap<String, IndexMap<String, (SemVersion, bool)>>;
+
+fn collect_dependency_versions<'a>(
+    specs: impl Iterator<Item = (&'a String, &'a String)>,
+    catalogs: &PnpmCatalogs,
+    path: &str,
+    versions: &mut WorkspaceVersions,
+) {
+    let package_versions = specs
+        .filter_map(|(name, spec)| {
+            let (range, from_catalog) = match spec.strip_prefix("catalog:") {
+                Some(catalog) => (catalogs.resolve(catalog, name)?, true),
+                None => (spec.as_str(), false),
+            };
+            let version = SemVersion::parse(range).ok()?;
+            Some((name, (version, from_catalog)))
+        })
+        .collect::<IndexMap<_, _>>();
+
+    for (name, (version, from_catalog)) in package_versions {
+        if version.is_valid() {
+            versions
+                .entry(name.clone())
+                .or_default()
+                .insert(path.to_owned(), (version, from_catalog));
+        }
+    }
 }
 
 pub fn collect_issues(config: &Config, packages_list: PackagesList) -> IssuesList<'_> {
@@ -262,6 +287,7 @@ pub fn collect_issues(config: &Config, packages_list: PackagesList) -> IssuesLis
         root_package,
         packages,
         packages_issues,
+        catalogs,
     } = packages_list;
 
     for package_issue in packages_issues {
@@ -279,76 +305,54 @@ pub fn collect_issues(config: &Config, packages_list: PackagesList) -> IssuesLis
     );
 
     let mut all_dependencies = IndexMap::new();
-    let mut joined_dependencies = IndexMap::new();
     let mut similar_dependencies_by_package = IndexMap::new();
 
-    if let Some(dependencies) = root_package.get_dependencies() {
-        joined_dependencies.extend(dependencies);
-    }
-
-    if let Some(dev_dependencies) = root_package.get_dev_dependencies() {
-        joined_dependencies.extend(dev_dependencies);
-    }
-
-    for (name, version) in joined_dependencies {
-        if version.is_valid() {
-            all_dependencies
-                .entry(name)
-                .or_insert_with(IndexMap::new)
-                .insert(root_package.get_path(), version);
-        }
-    }
+    collect_dependency_versions(
+        root_package.dependency_specs(),
+        &catalogs,
+        &root_package.get_path(),
+        &mut all_dependencies,
+    );
 
     for package in packages {
         if package.is_ignored(&config.ignore_package) {
             continue;
         }
 
-        let package_type = PackageType::Package(package.get_path());
+        let path = package.get_path();
+        let package_type = PackageType::Package(path.clone());
 
         issues.add(package_type.clone(), package.check_dependencies());
         issues.add(package_type.clone(), package.check_dev_dependencies());
         issues.add(package_type.clone(), package.check_peer_dependencies());
         issues.add(package_type.clone(), package.check_optional_dependencies());
 
-        let mut joined_dependencies = IndexMap::new();
+        if package.is_private() {
+            let types_in_dependencies = package
+                .dependency_names()
+                .filter(|name| name.starts_with("@types/"))
+                .cloned()
+                .collect::<Vec<_>>();
 
-        if let Some(dependencies) = package.get_dependencies() {
-            if package.is_private() {
-                let types_in_dependencies = dependencies
-                    .iter()
-                    .filter(|(name, _)| name.starts_with("@types/"))
-                    .map(|(name, _)| name.to_string())
-                    .collect::<Vec<_>>();
-
-                if !types_in_dependencies.is_empty() {
-                    issues.add_raw(
-                        package_type.clone(),
-                        TypesInDependenciesIssue::new(types_in_dependencies),
-                    );
-                }
-            }
-
-            joined_dependencies.extend(dependencies);
-        }
-
-        if let Some(dev_dependencies) = package.get_dev_dependencies() {
-            joined_dependencies.extend(dev_dependencies);
-        }
-
-        for (name, version) in joined_dependencies {
-            if version.is_valid() {
-                all_dependencies
-                    .entry(name)
-                    .or_insert_with(IndexMap::new)
-                    .insert(package.get_path(), version);
+            if !types_in_dependencies.is_empty() {
+                issues.add_raw(
+                    package_type,
+                    TypesInDependenciesIssue::new(types_in_dependencies),
+                );
             }
         }
+
+        collect_dependency_versions(
+            package.dependency_specs(),
+            &catalogs,
+            &path,
+            &mut all_dependencies,
+        );
     }
 
-    for (name, versions) in all_dependencies {
+    for (name, mut versions) in all_dependencies {
         if let Ok(similar_dependency) = SimilarDependency::try_from(name.as_str()) {
-            for (path, version) in versions.iter() {
+            for (path, (version, _)) in &versions {
                 similar_dependencies_by_package
                     .entry(path.clone())
                     .or_insert_with(
@@ -360,22 +364,19 @@ pub fn collect_issues(config: &Config, packages_list: PackagesList) -> IssuesLis
             }
         }
 
-        let mut filtered_versions = versions
-            .iter()
-            .filter(|(_, version)| {
+        if !config.ignore_dependency.is_empty() {
+            versions.retain(|_, (version, _)| {
                 !config
                     .ignore_dependency
                     .contains(&format!("{}@{}", name, version))
-            })
-            .map(|(path, version)| (path.clone(), version.clone()))
-            .collect::<IndexMap<_, _>>();
+            });
+        }
 
-        if filtered_versions.len() > 1
-            && !filtered_versions
+        if versions.len() > 1
+            && !versions
                 .values()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .all(|window| window[0] == window[1])
+                .map(|(version, _)| version)
+                .all(|version| version == &versions[0].0)
             && !config.ignore_dependency.contains(&name)
             && !config.ignore_dependency.iter().any(|dependency| {
                 if dependency.ends_with('*') {
@@ -390,13 +391,18 @@ pub fn collect_issues(config: &Config, packages_list: PackagesList) -> IssuesLis
                 false
             })
         {
-            filtered_versions.sort_keys();
+            versions.sort_keys();
+            let has_catalog_versions = versions.values().any(|(_, from_catalog)| *from_catalog);
 
             issues.add_raw(
                 PackageType::None,
                 MultipleDependencyVersionsIssue::new(
                     name,
-                    filtered_versions,
+                    versions
+                        .into_iter()
+                        .map(|(path, (version, _))| (path, version))
+                        .collect(),
+                    has_catalog_versions,
                     config.select.clone(),
                 ),
             );
@@ -457,6 +463,7 @@ mod test {
             root_package,
             packages,
             packages_issues,
+            ..
         } = result.unwrap();
 
         assert_eq!(root_package.get_name(), "basic");
@@ -475,12 +482,34 @@ mod test {
             root_package,
             packages,
             packages_issues,
+            ..
         } = result.unwrap();
 
         assert_eq!(root_package.get_name(), "pnpm");
         assert_eq!(packages.len(), 3);
         assert_eq!(packages_issues.len(), 1);
         assert!(packages_issues[0].name() == "non-existant-packages");
+    }
+
+    #[test]
+    fn collect_pnpm_catalog_dependencies() {
+        let root = Path::new("fixtures/pnpm-catalog");
+        let config = Config::default();
+        let issues = collect_issues(&config, collect_packages(root).unwrap());
+
+        assert_eq!(issues.total_len(), 3);
+        let issues = issues.into_iter().collect::<IndexMap<_, _>>();
+        let version_issue = &issues[&PackageType::None][0];
+        assert_eq!(version_issue.name(), "multiple-dependency-versions");
+        let message = version_issue.message();
+        assert!(message.contains("^5.9.0"));
+        assert!(message.contains("^6.0.0"));
+        assert!(message.contains("pnpm-workspace.yaml"));
+
+        let package = PackageType::Package(root.join("packages/default").display().to_string());
+        assert_eq!(issues[&package][0].name(), "types-in-dependencies");
+        assert!(issues[&package][0].message().contains("@types/react"));
+        assert_eq!(issues[&package][1].name(), "unsync-similar-dependencies");
     }
 
     #[test]
@@ -493,6 +522,7 @@ mod test {
             root_package,
             packages,
             packages_issues,
+            ..
         } = result.unwrap();
 
         assert_eq!(root_package.get_name(), "yarn-nohoist");
@@ -523,6 +553,7 @@ mod test {
             root_package,
             packages,
             packages_issues,
+            ..
         } = result.unwrap();
 
         assert_eq!(root_package.get_name(), "without-package-json");
@@ -549,6 +580,7 @@ mod test {
             root_package,
             packages,
             packages_issues,
+            ..
         } = result.unwrap();
 
         assert_eq!(root_package.get_name(), "empty-package-directories");

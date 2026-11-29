@@ -95,6 +95,8 @@ By default, running `--fix` with the `multiple-dependency-versions` rule will as
 sherif --fix --select highest
 ```
 
+If the mismatch involves a pnpm catalog reference, align the versions in `pnpm-workspace.yaml` or the package manifests. Sherif does not rewrite those references during version autofix.
+
 ### No-install mode
 
 If you don't want Sherif to run your packager manager's `install` command after running autofix, you can use the `--no-install` flag:
@@ -133,6 +135,8 @@ sherif -p "./integrations/*"
 #### `multiple-dependency-versions` ❌
 
 A given dependency should use the same version across the monorepo.
+
+In pnpm workspaces, Sherif compares the version ranges behind `catalog:` and `catalog:<name>` references. The `unsync-similar-dependencies` rule also uses those ranges.
 
 You can ignore this rule for a specific dependency and version or all versions of a dependency if it's expected in your monorepo by using `--ignore-dependency <name@version>` / `--ignore-dependency <name>` (or `-i <name@version>` / `-i <name>`):
 

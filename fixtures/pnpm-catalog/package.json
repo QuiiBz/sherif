@@ -1,0 +1,9 @@
+{
+  "name": "pnpm-catalog",
+  "private": true,
+  "packageManager": "pnpm@10.0.0",
+  "devDependencies": {
+    "typescript": "catalog:",
+    "zod": "catalog:"
+  }
+}
