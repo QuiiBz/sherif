@@ -1,0 +1,11 @@
+{
+  "name": "default-catalog",
+  "private": true,
+  "dependencies": {
+    "@types/react": "catalog:",
+    "react": "catalog:default",
+    "react-dom": "catalog:",
+    "typescript": "^5.9.0",
+    "zod": "^4.0.0"
+  }
+}

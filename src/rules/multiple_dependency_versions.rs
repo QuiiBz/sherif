@@ -12,6 +12,7 @@ use std::{borrow::Cow, fs, path::PathBuf};
 pub struct MultipleDependencyVersionsIssue {
     name: String,
     versions: IndexMap<String, SemVersion>,
+    has_catalog_versions: bool,
     select: Option<AutofixSelect>,
     fixed: bool,
 }
@@ -20,6 +21,7 @@ impl MultipleDependencyVersionsIssue {
     pub fn new(
         name: String,
         mut versions: IndexMap<String, SemVersion>,
+        has_catalog_versions: bool,
         select: Option<AutofixSelect>,
     ) -> Box<Self> {
         versions.sort_by(|_, a, _, b| b.cmp(a));
@@ -27,6 +29,7 @@ impl MultipleDependencyVersionsIssue {
         Box::new(Self {
             name,
             versions,
+            has_catalog_versions,
             select,
             fixed: false,
         })
@@ -122,7 +125,8 @@ impl Issue for MultipleDependencyVersionsIssue {
     fn message(&self) -> String {
         let mut group = vec![];
 
-        self.versions
+        let mut message = self
+            .versions
             .iter()
             .map(|(package, version)| {
                 let mut common_path = package.split('/').collect::<Vec<_>>();
@@ -165,7 +169,13 @@ impl Issue for MultipleDependencyVersionsIssue {
                 )
             })
             .collect::<Vec<String>>()
-            .join("\n")
+            .join("\n");
+
+        if self.has_catalog_versions {
+            message.push_str("\n  Align these versions in pnpm-workspace.yaml or package.json.");
+        }
+
+        message
     }
 
     fn why(&self) -> Cow<'static, str> {
@@ -176,6 +186,10 @@ impl Issue for MultipleDependencyVersionsIssue {
     }
 
     fn fix(&mut self, _package_type: &PackageType) -> Result<()> {
+        if self.has_catalog_versions {
+            return Ok(());
+        }
+
         if let Some(autofix_version) = self.get_autofix_version()? {
             for package in self.versions.keys() {
                 let path = PathBuf::from(package).join("package.json");
@@ -183,19 +197,17 @@ impl Issue for MultipleDependencyVersionsIssue {
                 let (mut value, indent, lineending) =
                     json::deserialize::<serde_json::Value>(&value)?;
 
-                if let Some(dependencies) = value.get_mut("dependencies") {
-                    let dependencies = dependencies.as_object_mut().unwrap();
-
-                    if let Some(dependency) = dependencies.get_mut(&self.name) {
-                        *dependency = serde_json::Value::String(autofix_version.clone());
-                    }
-                }
-
-                if let Some(dev_dependencies) = value.get_mut("devDependencies") {
-                    let dev_dependencies = dev_dependencies.as_object_mut().unwrap();
-
-                    if let Some(dev_dependency) = dev_dependencies.get_mut(&self.name) {
-                        *dev_dependency = serde_json::Value::String(autofix_version.clone());
+                for section in ["dependencies", "devDependencies"] {
+                    if let Some(dependency) = value
+                        .get_mut(section)
+                        .and_then(|dependencies| dependencies.get_mut(&self.name))
+                    {
+                        if !dependency
+                            .as_str()
+                            .is_some_and(|spec| spec.starts_with("catalog:"))
+                        {
+                            *dependency = serde_json::Value::String(autofix_version.clone());
+                        }
                     }
                 }
 
@@ -223,6 +235,7 @@ mod test {
                 "./packages/package-b".into() => SemVersion::parse("1.2.4").unwrap(),
                 "./package-c".into() => SemVersion::parse("1.2.5").unwrap(),
             },
+            false,
             None,
         );
 
@@ -236,6 +249,22 @@ mod test {
     }
 
     #[test]
+    fn catalog_versions_are_not_autofixed() {
+        let mut issue = MultipleDependencyVersionsIssue::new(
+            "test".to_string(),
+            indexmap::indexmap! {
+                "./missing-package-a".into() => SemVersion::parse("1.2.3").unwrap(),
+                "./missing-package-b".into() => SemVersion::parse("1.2.4").unwrap(),
+            },
+            true,
+            Some(AutofixSelect::Highest),
+        );
+
+        issue.fix(&PackageType::None).unwrap();
+        assert_eq!(issue.level(), IssueLevel::Error);
+    }
+
+    #[test]
     fn root() {
         let issue = MultipleDependencyVersionsIssue::new(
             "test".to_string(),
@@ -244,6 +273,7 @@ mod test {
                 "./packages/package-a".into() => SemVersion::parse("1.2.3").unwrap(),
                 "./packages/package-b".into() => SemVersion::parse("3.1.6").unwrap(),
             },
+            false,
             None,
         );
 
@@ -258,6 +288,7 @@ mod test {
             indexmap::indexmap! {
                 "./package-a".into() => SemVersion::parse("1.2.3").unwrap(),
             },
+            false,
             None,
         );
 
@@ -274,6 +305,7 @@ mod test {
                 "./apps/package-b".into() => SemVersion::parse("1.2.3").unwrap(),
                 "./packages/package-c".into() => SemVersion::parse("3.1.6").unwrap(),
             },
+            false,
             None,
         );
 
@@ -290,6 +322,7 @@ mod test {
                 "./apps/package-b".into() => SemVersion::parse("5.0.0-next.3").unwrap(),
                 "./packages/package-c".into() => SemVersion::parse("5.0.0-next.6").unwrap(),
             },
+            false,
             None,
         );
 
@@ -306,6 +339,7 @@ mod test {
                 "./apps/package-b".into() => SemVersion::parse("^1.2.3").unwrap(),
                 "./packages/package-c".into() => SemVersion::parse("~3.1.6").unwrap(),
             },
+            false,
             None,
         );
 
@@ -322,6 +356,7 @@ mod test {
                 "./packages/package-b".into() => SemVersion::parse("3.1.6").unwrap(),
                 "./packages/package-c".into() => SemVersion::parse("3.1.6").unwrap(),
             },
+            false,
             None,
         );
 

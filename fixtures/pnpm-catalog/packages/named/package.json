@@ -1,0 +1,7 @@
+{
+  "name": "named-catalog",
+  "private": true,
+  "devDependencies": {
+    "typescript": "catalog:ts6"
+  }
+}
